@@ -1,0 +1,239 @@
+---
+title: "Riqueza de felidos en Costa Rica"
+author: "Jorge Juárez Guevara"
+date: 2026-06-09
+format: 
+  dashboard:
+    orientation: rows
+    nav-buttons:
+      - icon: github
+        href: https://github.com
+      - icon: instagram
+        href: https://instagram.com
+lang: es
+---
+
+```{r}
+#| label: carga-paquetes
+
+library(tidyverse)
+library(sf)
+library(tmap)
+library(plotly)
+library(DT)
+library(leaflet)
+library(leaflet.extras)
+
+# Modo interactivo para los mapas tmap
+tmap_mode("view")
+```
+
+```{r}
+#| label: carga-datos
+
+# Áreas de conservación del SINAC (polígonos)
+areas_conservacion <- st_read(
+  "areas-conservacion.gpkg",
+  quiet = TRUE
+)
+
+# Registros de presencia de félidos silvestres (puntos)
+felidos <- st_read(
+  "felidos.csv",
+  options = c(
+    "X_POSSIBLE_NAMES=decimalLongitude",
+    "Y_POSSIBLE_NAMES=decimalLatitude"
+  ),
+  quiet = TRUE
+)
+st_crs(felidos) <- 4326
+```
+
+```{r}
+#| label: Versión simplificada de las áreas
+
+
+# Versión simplificada de las áreas, solo para dibujarlas en los mapas
+areas_conservacion_simplificadas <-
+  areas_conservacion |>
+  st_transform(8908) |>                               # CRTM05 (metros)
+  st_simplify(dTolerance = 500, preserveTopology = TRUE) |>
+  st_transform(4326)   
+```
+
+```{r}
+#| label: preparacion-riqueza
+#| message: false
+#| warning: false
+
+# Unión espacial: a cada registro de félido se le agrega el código del área
+# de conservación que lo contiene. Se usan las geometrías ORIGINALES (sin
+# simplificar), para no perder precisión en los bordes de los polígonos.
+felidos_union_areas <- st_join(
+  x = felidos,
+  y = dplyr::select(areas_conservacion, codigo_ac, nombre_ac, siglas_ac),
+  join = st_intersects
+)
+
+# Riqueza = cantidad de especies distintas por área de conservación
+riqueza_felidos_areas <-
+  felidos_union_areas |>
+  st_drop_geometry() |>
+  filter(!is.na(codigo_ac)) |>
+  group_by(codigo_ac) |>
+  summarize(riqueza_especies_felidos = n_distinct(species, na.rm = TRUE))
+
+# Versión SIMPLIFICADA de las áreas, solo para dibujarlas en los mapas.
+# La tolerancia se expresa en metros, por lo que se proyecta a CRTM05
+# (EPSG:5367) antes de simplificar y se regresa a WGS84 (EPSG:4326) para
+# leaflet. Esta capa NO se usa en la unión espacial anterior.
+areas_conservacion_simplificadas <-
+  areas_conservacion |>
+  st_transform(8908) |>
+  st_simplify(dTolerance = 500, preserveTopology = TRUE) |>
+  st_transform(4326)
+
+# A los polígonos SIMPLIFICADOS se les agrega la columna de riqueza (unión
+# por atributo, no espacial); las áreas sin registros reciben 0 en lugar de NA.
+areas_union_riqueza <-
+  left_join(
+    x = areas_conservacion_simplificadas,
+    y = riqueza_felidos_areas,
+    by = "codigo_ac"
+  ) |>
+  replace_na(list(riqueza_especies_felidos = 0))
+
+# Indicadores para las cajas de valor
+total_registros <- nrow(felidos)
+total_especies  <- n_distinct(felidos$species, na.rm = TRUE)
+
+# Riqueza máxima y áreas de conservación que la alcanzan (puede haber empate)
+riqueza_maxima <- max(areas_union_riqueza$riqueza_especies_felidos)
+siglas_areas_mayor_riqueza <-
+  areas_union_riqueza |>
+  st_drop_geometry() |>
+  filter(riqueza_especies_felidos == riqueza_maxima) |>
+  arrange(siglas_ac) |>
+  pull(siglas_ac) |>
+  paste(collapse = ", ")
+```
+
+
+
+## Row (height=15%)
+
+```{r}
+#| label: valuebox-registros
+#| content: valuebox
+#| title: "Registros de presencia"
+list(icon = "geo-alt", color = "primary", value = total_registros)
+```
+
+```{r}
+#| content: valuebox
+#| title: "Riqueza de especies"
+list(icon = "diagram-3", color = "success", value = total_especies)
+```
+
+```{r}
+#| content: valuebox
+list(
+  icon  = "trophy",
+  color = "warning",
+  title = paste0("Áreas de conservación con mayor riqueza (", riqueza_maxima, " especies)"),
+  value = siglas_areas_mayor_riqueza
+)
+```
+
+## Row (height=80%)
+
+### Column {width=60% .tabset}
+
+```{r}
+#| title: "Registros agrupados"
+leaflet() |>
+  setView(lng = -84.2, lat = 9.6, zoom = 7) |>
+  addProviderTiles(providers$OpenStreetMap, group = "OpenStreetMap") |>
+  addProviderTiles(providers$CartoDB.Positron, group = "CartoDB Positron") |>
+  addPolygons(data = areas_conservacion_simplificadas, weight = 1, color = "black", fillOpacity = 0,
+              label = ~nombre_ac, group = "Áreas de conservación") |>
+  addMarkers(data = felidos, label = ~species,
+             clusterOptions = markerClusterOptions(), group = "Félidos") |>
+  addLayersControl(baseGroups = c("OpenStreetMap", "CartoDB Positron"),
+                   overlayGroups = c("Áreas de conservación", "Félidos")) |>
+  addScaleBar(position = "bottomleft")
+```
+
+```{r}
+#| title: "Mapa de calor"
+leaflet() |>
+  setView(lng = -84.2, lat = 9.6, zoom = 7) |>
+  addProviderTiles(providers$OpenStreetMap, group = "OpenStreetMap") |>
+  addPolygons(data = areas_conservacion_simplificadas, weight = 1, color = "black", fillOpacity = 0,
+              label = ~nombre_ac, group = "Áreas de conservación") |>
+  addHeatmap(data = felidos, radius = 15, blur = 20, minOpacity = 0.3,
+             group = "Mapa de calor") |>
+  addScaleBar(position = "bottomleft")
+```
+
+```{r}
+#| title: "Riqueza por área de conservación"
+tm_view(set_view = c(lon = -84.2, lat = 9.6, zoom = 7)) +
+  tm_basemap(c("OpenStreetMap", "Esri.WorldImagery")) +
+  tm_shape(areas_union_riqueza, name = "Riqueza de félidos") +
+    tm_fill(fill = "riqueza_especies_felidos",
+            fill.scale = tm_scale_intervals(style = "quantile", values = "Greens"),
+            fill.legend = tm_legend(title = "Riqueza")) +
+    tm_borders(col = "black", lwd = 0.8)
+```
+
+### Column {width=40%}
+
+```{r}
+#| title: "Riqueza por área de conservación"
+grafico_riqueza <-
+  areas_union_riqueza |>
+  st_drop_geometry() |>
+  ggplot(aes(
+    x = riqueza_especies_felidos,
+    y = reorder(siglas_ac, riqueza_especies_felidos)
+  )) +
+  geom_col(
+    fill = "#41ab5d",
+    aes(text = paste0(
+      "Área de conservación: ", nombre_ac, "\n",
+      "Riqueza de félidos: ", riqueza_especies_felidos
+    ))
+  ) +
+  ggtitle("Riqueza de especies de félidos por área de conservación") +
+  xlab("Riqueza de especies de félidos") +
+  ylab("Área de conservación") +
+  theme_minimal()
+
+ggplotly(grafico_riqueza, tooltip = "text") |>
+  config(locale = "es")
+```
+
+## Row {height=30%}
+
+```{r}
+#| title: "Registros de presencia de félidos"
+felidos_union_areas |>
+  st_drop_geometry() |>
+  dplyr::select(
+    gbifID, species, decimalLongitude, decimalLatitude,
+    locality, nombre_ac, eventDate
+  ) |>
+  datatable(
+    colnames = c(
+      "gbifID", "Especie", "Longitud", "Latitud",
+      "Localidad", "Área de conservación", "Fecha"
+    ),
+    rownames = FALSE,
+    options = list(
+      pageLength = 10,
+      language = list(url = '//cdn.datatables.net/plug-ins/1.10.11/i18n/Spanish.json')
+    )
+  ) |>
+  formatRound(c("decimalLongitude", "decimalLatitude"), digits = 5)
+```
